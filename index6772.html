@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Balanced Vision - Posture Monitor</title>
+    <style>
+        :root {
+            --bg-color: #1a1a1a;
+            --card-bg: #2d2d2d;
+            --text-color: #ffffff;
+            --text-highlight: #00ffcc;
+            --danger-color: #ff3333;
+            --warn-color: #ffaa00;
+            --success-color: #00ff66;
+        }
+        body { background-color: var(--bg-color); color: var(--text-color); font-family: sans-serif; margin: 0; padding: 20px; display: flex; justify-content: center; }
+        .app-container { width: 100%; max-width: 500px; }
+        .header { text-align: center; margin-bottom: 20px; }
+        .badge { display: inline-block; padding: 6px 12px; border-radius: 4px; font-size: 14px; font-weight: bold; }
+        .card { background: var(--card-bg); padding: 18px; border-radius: 12px; margin-bottom: 15px; box-shadow: 0 4px 6px rgba(0,0,0,0.3); }
+        .card-title { margin-top: 0; font-size: 18px; color: var(--text-highlight); }
+        .visualizer-container { height: 150px; position: relative; background: rgba(0,0,0,0.3); border-radius: 8px; margin-bottom: 15px; overflow: hidden; }
+        .gyro-space { width: 100%; height: 100%; position: relative; }
+        .center-cross.horizontal { width: 100%; height: 1px; background: #3a3a3a; position: absolute; top: 50%; left: 0; }
+        .center-cross.vertical { width: 1px; height: 100%; background: #3a3a3a; position: absolute; top: 0; left: 50%; }
+        .bubble { width: 28px; height: 28px; background: var(--success-color); border-radius: 50%; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); transition: transform 0.1s ease; }
+        .data-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 15px; }
+        .data-item { background: #3a3a3a; padding: 12px; border-radius: 8px; text-align: center; }
+        .data-label { font-size: 12px; color: #aaa; }
+        .data-value { font-size: 28px; font-weight: bold; color: var(--text-highlight); }
+        .status-bar { background: #3a3a3a; padding: 12px; border-radius: 8px; text-align: center; font-weight: bold; margin-bottom: 15px; }
+        .btn-connect { width: 100%; background: linear-gradient(135deg, #00ffcc, #00b386); color: #000; border: none; padding: 14px; border-radius: 8px; font-size: 16px; font-weight: bold; cursor: pointer; margin-bottom: 15px; position: relative; z-index: 10; }
+        .btn-connect:active { transform: scale(0.98); }
+        .btn-action { width: 100%; background: #444; color: white; border: 1px solid #555; padding: 12px; border-radius: 8px; font-size: 16px; cursor: pointer; }
+        .debug-log { font-size: 12px; color: #ffaa00; margin-top: 10px; text-align: center; word-break: break-word; }
+    </style>
+</head>
+<body>
+
+    <div class="app-container">
+        <div class="header">
+            <h1>BALANCED VISION</h1>
+            <div class="badge" id="ble-status" style="background: var(--danger-color);">BLE: ยังไม่ได้เชื่อมต่อ</div>
+        </div>
+
+        <button type="button" class="btn-connect" id="connect-btn">🔗 เชื่อมต่ออุปกรณ์ (Bluetooth)</button>
+
+        <div class="card">
+            <h3 class="card-title">การวิเคราะห์ท่าทางแบบเรียลไทม์</h3>
+            <div class="visualizer-container">
+                <div class="gyro-space">
+                    <div class="center-cross horizontal"></div>
+                    <div class="center-cross vertical"></div>
+                    <div class="bubble" id="gyro-bubble"></div>
+                </div>
+            </div>
+            
+            <div class="data-grid">
+                <div class="data-item">
+                    <div class="data-label">เอียงซ้าย-ขวา (Roll)</div>
+                    <div class="data-value" id="roll-val">0°</div>
+                </div>
+                <div class="data-item">
+                    <div class="data-label">ก้ม-เงย (Pitch)</div>
+                    <div class="data-value" id="pitch-val">0°</div>
+                </div>
+            </div>
+
+            <div class="status-bar" id="posture-status">สถานะ: กำลังรอข้อมูล...</div>
+            <div class="debug-log" id="debug-text">พร้อมทำงาน (คลิกปุ่มสีเขียวด้านบนเพื่อสแกน)</div>
+        </div>
+
+        <button type="button" class="btn-action" id="calibrate-btn">🎯 ตั้งค่าออฟเซ็ตมุมตรง (Set 0°)</button>
+    </div>
+
+    <script>
+        let bluetoothDevice;
+        let bleCharacteristic;
+        let currentRoll = 0;
+        let currentPitch = 0;
+        let offsetRoll = 0;
+        let offsetPitch = 0;
+
+        const SERVICE_UUID = "19b10000-e8f2-537e-4f6c-d104768a1214";
+        const CHARACTERISTIC_UUID = "19b10001-e8f2-537e-4f6c-d104768a1214";
+
+        const statusBadge = document.getElementById('ble-status');
+        const debugText = document.getElementById('debug-text');
+
+        // ผูก Event Listener กับปุ่มโดยตรง (เสถียรกว่า onclick ใน HTML)
+        document.getElementById('connect-btn').addEventListener('click', async () => {
+            // 1. ตรวจสอบว่าเบราว์เซอร์และ URL รองรับ Web Bluetooth หรือไม่
+            if (!navigator.bluetooth) {
+                const msg = "❌ เบราว์เซอร์ไม่รองรับ Web Bluetooth (ต้องเปิดผ่าน Chrome/Edge บน http://localhost หรือ http://127.0.0.1 เท่านั้น)";
+                debugText.innerText = msg;
+                alert(msg);
+                return;
+            }
+
+            try {
+                statusBadge.innerText = "กำลังเปิดหน้าต่างค้นหา...";
+                statusBadge.style.background = "var(--warn-color)";
+                statusBadge.style.color = "#000";
+                debugText.innerText = "กำลังค้นหาอุปกรณ์ชื่อขึ้นต้นด้วย Balanced...";
+
+                // 2. กรองหาเฉพาะอุปกรณ์ที่ชื่อขึ้นต้นด้วย "Balanced" (ตัดปัญหาแพ็กเก็ตซ้อน)
+                bluetoothDevice = await navigator.bluetooth.requestDevice({
+                    filters: [{ namePrefix: 'Balanced' }],
+                    optionalServices: [SERVICE_UUID]
+                });
+
+                debugText.innerText = "พบอุปกรณ์: " + bluetoothDevice.name + " กำลังเชื่อมต่อ...";
+                bluetoothDevice.addEventListener('gattserverdisconnected', onDisconnected);
+
+                const server = await bluetoothDevice.gatt.connect();
+                const service = await server.getPrimaryService(SERVICE_UUID);
+                bleCharacteristic = await service.getCharacteristic(CHARACTERISTIC_UUID);
+
+                await bleCharacteristic.startNotifications();
+                bleCharacteristic.addEventListener('characteristicvaluechanged', handleNotifications);
+
+                statusBadge.innerText = "BLE: เชื่อมต่อแล้ว (" + bluetoothDevice.name + ")";
+                statusBadge.style.background = "var(--success-color)";
+                statusBadge.style.color = "#000";
+                debugText.innerText = "✅ รับส่งข้อมูลเรียลไทม์สำเร็จ";
+
+            } catch (error) {
+                console.error(error);
+                statusBadge.innerText = "BLE: เชื่อมต่อไม่สำเร็จ";
+                statusBadge.style.background = "var(--danger-color)";
+                statusBadge.style.color = "#fff";
+                debugText.innerText = "สาเหตุ: " + error.message;
+            }
+        });
+
+        document.getElementById('calibrate-btn').addEventListener('click', () => {
+            offsetRoll = currentRoll;
+            offsetPitch = currentPitch;
+            debugText.innerText = "🎯 รีเซ็ตมุมศูนย์กลาง (0°) เรียบร้อยแล้ว";
+        });
+
+        function handleNotifications(event) {
+            const value = event.target.value;
+            currentRoll = value.getInt8(0);
+            currentPitch = value.getInt8(1);
+
+            let roll = currentRoll - offsetRoll;
+            let pitch = currentPitch - offsetPitch;
+
+            document.getElementById('roll-val').innerText = roll + "°";
+            document.getElementById('pitch-val').innerText = pitch + "°";
+
+            const bubble = document.getElementById('gyro-bubble');
+            let posX = 50 + (roll * 1.5);
+            let posY = 50 + (pitch * 1.5);
+            bubble.style.left = Math.max(10, Math.min(90, posX)) + '%';
+            bubble.style.top = Math.max(10, Math.min(90, posY)) + '%';
+
+            const statusEl = document.getElementById('posture-status');
+            if (Math.abs(pitch) > 15 || Math.abs(roll) > 15) {
+                statusEl.innerText = "⚠️ คำเตือน: ท่าทางไม่ถูกต้อง (คอเอียง/ก้มเกินไป)";
+                statusEl.style.color = "var(--danger-color)";
+            } else {
+                statusEl.innerText = "✅ ท่าทางปกติ (ทรงตัวดี)";
+                statusEl.style.color = "var(--success-color)";
+            }
+        }
+
+        function onDisconnected() {
+            statusBadge.innerText = "BLE: หลุดการเชื่อมต่อ";
+            statusBadge.style.background = "var(--danger-color)";
+            statusBadge.style.color = "#fff";
+            debugText.innerText = "⚠️ สัญญาณขาดหาย กดปุ่มด้านบนเพื่อเชื่อมต่อใหม่";
+        }
+    </script>
+</body>
+</html>
